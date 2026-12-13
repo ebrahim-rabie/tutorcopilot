@@ -2,14 +2,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .embedding import get_embedder
 from .generate import Generator
+from .guardrails.manager import GuardrailManager, build_guardrails
 from .index import Index, load_or_build_index
+from .observability.otel import init_tracing
 from .pipeline import answer_question
 from .rerank import CrossEncoderReranker
 from .settings import Settings
@@ -49,6 +51,7 @@ class AskResponse(BaseModel):
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
+    init_tracing(settings)
     app = FastAPI(
         title="TutorCopilot",
         version="0.2.0",
@@ -71,12 +74,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.generator = Generator(settings)
         return app.state.generator
 
+    def get_guardrails_dep() -> GuardrailManager:
+        if not hasattr(app.state, "guardrails"):
+            app.state.guardrails = build_guardrails(settings, get_generator_dep())
+        return app.state.guardrails
+
     app.state.get_index_dep = get_index_dep
     app.state.get_generator_dep = get_generator_dep
+    app.state.get_guardrails_dep = get_guardrails_dep
 
     # Phase 2 dependencies (lazy)
     if PHASE2_AVAILABLE:
-        app.state.memory = MemoryManager()
+        app.state.memory = MemoryManager(
+            long_term_path=settings.episodic_dir.parent / "memory",
+            episodic_path=settings.episodic_dir,
+        )
 
         def get_tool_registry_dep() -> ToolRegistry:
             if not hasattr(app.state, "tool_registry"):
@@ -85,6 +97,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     index=idx,
                     memory=app.state.memory,
                     use_rerank=settings.use_rerank,
+                    generator=get_generator_dep(),
+                    notes_dir=getattr(settings, "notes_dir", None),
                 )
             return app.state.tool_registry
 
@@ -110,9 +124,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/ask")
     def ask(
         req: AskRequest,
+        request: Request,
         index: Index = Depends(get_index_dep),
         generator: Generator = Depends(get_generator_dep),
+        guardrails: GuardrailManager = Depends(get_guardrails_dep),
     ):
+        client_id = request.client.host if request.client else "default"
+        allowed, err = guardrails.check_rate_limit(client_id)
+        if not allowed:
+            raise HTTPException(status_code=429, detail=err)
+        valid, err = guardrails.validate_input(req.question)
+        if not valid:
+            raise HTTPException(status_code=400, detail=err)
+
         trace = Trace(settings.trace_dir)
         try:
             result = answer_question(
@@ -143,7 +167,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/traces/{trace_id}")
     def get_trace(trace_id: str):
-        trace = load_trace(settings.trace_dir, trace_id)
+        try:
+            trace = load_trace(settings.trace_dir, trace_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if trace is None:
             raise HTTPException(status_code=404, detail="trace not found")
         return trace

@@ -41,6 +41,7 @@ class Settings(BaseSettings):
 
     # --- Paths ---
     sources_dir: Path = ROOT_DIR / "data" / "sources"
+    notes_dir: Path = ROOT_DIR / "data" / "notes"
     index_dir: Path = ROOT_DIR / "config" / "saved_index"
     trace_dir: Path = ROOT_DIR / "traces"
     eval_data_path: Path = ROOT_DIR / "evals" / "golden_queries.jsonl"

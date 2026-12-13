@@ -398,3 +398,42 @@ def test_plan_fast_fails_on_daily_quota(tmp_path):
     assert resp is None
     assert err is not None and "TPD" in err
     assert len(client.chat.completions.calls) == 1  # no futile retries
+
+
+def test_agent_stream_cycle_detection_and_citations(tmp_path):
+    """Unified streaming engine enforces cycle detection and includes citations in done."""
+    settings, _index, memory, registry = build_test_registry(tmp_path)
+    trace = Trace(settings.trace_dir)
+    always = json.dumps(
+        {
+            "thought": "repeat search",
+            "tool": "search_knowledge",
+            "args": {"query": "hybrid retrieval"},
+            "final_answer": None,
+        }
+    )
+    client = FakeOpenAIClient(always=always)
+    gen = Generator(settings, client=client)
+
+    events = asyncio.run(
+        _collect(
+            run_agent_stream(
+                question="What is hybrid retrieval?",
+                generator=gen,
+                registry=registry,
+                memory=memory,
+                settings=settings,
+                trace=trace,
+                max_iterations=8,
+                conv_id="stream_cycle",
+            )
+        )
+    )
+
+    step_starts = [e for e in events if e["type"] == "step_start"]
+    assert len(step_starts) == 3  # stopped on 3rd repeated tool call, well before max_iterations=8
+    final = next(e for e in events if e["type"] == "final_answer")
+    assert "repeating" in final["answer"].lower()
+    done = next(e for e in events if e["type"] == "done")
+    assert len(done["citations"]) >= 1
+    assert done["citations"][0]["source"] == "hybrid-retrieval.md"

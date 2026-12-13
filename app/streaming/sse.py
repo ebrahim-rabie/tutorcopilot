@@ -43,10 +43,19 @@ async def stream_agent(
     trace: Trace,
     max_iterations: int = 6,
     conv_id: str | None = None,
+    use_rerank: bool | None = None,
 ) -> AsyncGenerator[StreamEvent, None]:
     """Convert run_agent_stream to StreamEvent objects."""
     async for event in run_agent_stream(
-        question, generator, registry, memory, settings, trace, max_iterations, conv_id
+        question,
+        generator,
+        registry,
+        memory,
+        settings,
+        trace,
+        max_iterations,
+        conv_id,
+        use_rerank=use_rerank,
     ):
         yield StreamEvent(type=event["type"], data=event)
 
@@ -65,10 +74,19 @@ async def sse_generator(
     trace: Trace,
     max_iterations: int = 6,
     conv_id: str | None = None,
+    use_rerank: bool | None = None,
 ) -> AsyncGenerator[str, None]:
     """Yield SSE-formatted strings for FastAPI StreamingResponse."""
     async for event in stream_agent(
-        question, generator, registry, memory, settings, trace, max_iterations, conv_id
+        question,
+        generator,
+        registry,
+        memory,
+        settings,
+        trace,
+        max_iterations,
+        conv_id,
+        use_rerank=use_rerank,
     ):
         yield format_sse(event)
     # End marker

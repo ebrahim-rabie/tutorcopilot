@@ -46,3 +46,16 @@ def test_voice_routes_in_openapi(client):
     paths = client.get("/openapi.json").json()["paths"]
     assert "/agent/transcribe" in paths
     assert "/agent/speak" in paths
+    assert "/agent/conversations" in paths
+
+
+def test_upgraded_ui_elements_present(client):
+    html = client.get("/").text
+    assert 'id="conv-list"' in html
+    assert 'id="trace-drawer"' in html
+    assert 'id="btn-quiz"' in html
+    js = client.get("/static/app.js").text
+    assert "renderMarkdown" in js
+    assert "openTraceDrawer" in js
+    assert "revokeObjectURL" in js
+    assert "/agent/conversations" in js

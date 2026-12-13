@@ -68,12 +68,41 @@ class Index:
         self._build_embeddings()
         self._build_bm25()
 
+    def append_document(self, source: str, text: str) -> int:
+        """Incrementally chunk, embed, and index a single document (e.g. a saved note)."""
+        chunker = get_chunker(self.settings, embedder=self.embedder)
+        new_chunks = chunker.chunk_text(text, source=source)
+        if not new_chunks:
+            return 0
+        # Remove previous chunks from the same source to avoid duplicates on note updates
+        if any(c.source == source for c in self.chunks):
+            keep_idx = [i for i, c in enumerate(self.chunks) if c.source != source]
+            self.chunks = [self.chunks[i] for i in keep_idx]
+            if self._matrix is not None and len(self._matrix) > 0:
+                self._matrix = (
+                    self._matrix[keep_idx]
+                    if keep_idx
+                    else np.zeros((0, self._matrix.shape[1]), dtype=np.float32)
+                )
+        new_vecs = self.embedder.embed_texts([c.text for c in new_chunks])
+        self.chunks.extend(new_chunks)
+        if self._matrix is None or len(self._matrix) == 0:
+            self._matrix = new_vecs
+        else:
+            self._matrix = np.vstack([self._matrix, new_vecs])
+        self._build_bm25()
+        return len(new_chunks)
+
     def build_from_directory(self, sources_dir: Path | None = None) -> None:
         sources_dir = Path(sources_dir or self.settings.sources_dir)
         texts: dict[str, str] = {}
         for pattern in ("*.md", "*.txt"):
             for path in sorted(sources_dir.glob(pattern)):
                 texts[path.name] = path.read_text(encoding="utf-8")
+        notes_dir = getattr(self.settings, "notes_dir", None)
+        if notes_dir and Path(notes_dir).exists() and sources_dir == Path(self.settings.sources_dir):
+            for path in sorted(Path(notes_dir).glob("*.md")):
+                texts[f"notes/{path.name}"] = path.read_text(encoding="utf-8")
         if not texts:
             raise FileNotFoundError(f"No source documents found in {sources_dir}")
         self.add_documents(texts)

@@ -79,14 +79,15 @@ class GuardrailManager:
 
     def validate_input(self, text: str) -> tuple[bool, str | None]:
         """Basic input sanitization."""
-        if (
-            len(text) > self.settings.max_input_chars
-            if hasattr(self.settings, "max_input_chars")
-            else 5000
-        ):
-            return False, "Input too long."
-        # Block obvious injection patterns
-        suspicious = ["<script", "javascript:", "data:", "eval(", "exec("]
+        max_chars = getattr(
+            self.settings,
+            "agent_max_input_chars",
+            getattr(self.settings, "max_input_chars", 5000),
+        )
+        if len(text) > max_chars:
+            return False, f"Input too long (max {max_chars} chars)."
+        # Block obvious XSS / HTML injection patterns (avoid blocking normal code questions like eval())
+        suspicious = ["<script", "</script", "javascript:", "data:text/html", "onerror=", "onload="]
         if any(s in text.lower() for s in suspicious):
             return False, "Suspicious input detected."
         return True, None

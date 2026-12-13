@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -9,6 +10,7 @@ from dataclasses import dataclass, field
 
 from app.generate import Generator
 from app.memory.manager import MemoryManager
+from app.observability.otel import span as otel_span
 from app.settings import Settings
 from app.tools.registry import ToolRegistry, ToolResult
 from app.tracing import Trace
@@ -145,7 +147,7 @@ def _is_quota_exhausted(err: str | None) -> bool:
 
 
 def _plan(generator: Generator, settings: Settings, messages: list[dict]):
-    """Planning call with corrective retries on API rejection.
+    """Planning call with corrective retries on API rejection (sync).
 
     Groq + gpt-oss intermittently rejects json-mode replies
     (``json_validate_failed``, often with empty ``failed_generation``) and
@@ -160,6 +162,28 @@ def _plan(generator: Generator, settings: Settings, messages: list[dict]):
             time.sleep(_retry_delay(err))
         attempt = messages if i == 0 else [*messages, {"role": "user", "content": _FORMAT_REMINDER}]
         resp, err = _plan_once(generator, settings, attempt, json_mode=json_mode)
+        if resp is not None:
+            return resp, None
+        if _is_quota_exhausted(err):
+            return None, err
+    return None, err
+
+
+async def _plan_async(generator: Generator, settings: Settings, messages: list[dict]):
+    """Non-blocking planning call for async FastAPI/SSE execution."""
+    sequence = [True, True, False, True, False, False]
+    err = None
+    for i, json_mode in enumerate(sequence):
+        if i:
+            await asyncio.sleep(_retry_delay(err))
+        attempt = messages if i == 0 else [*messages, {"role": "user", "content": _FORMAT_REMINDER}]
+        with otel_span(
+            "agent.plan",
+            attributes={"llm.model": settings.llm_model, "attempt": i + 1, "json_mode": json_mode},
+        ):
+            resp, err = await asyncio.to_thread(
+                _plan_once, generator, settings, attempt, json_mode=json_mode
+            )
         if resp is not None:
             return resp, None
         if _is_quota_exhausted(err):
@@ -292,7 +316,16 @@ def _apply_grounding(
             decision["final_answer"] = None
 
 
-async def run_agent_loop(
+def _resolve_session_id(memory: MemoryManager, conv_id: str | None) -> str | None:
+    """Resolve which memory session to read/write while preserving legacy callers."""
+    if conv_id and (
+        conv_id in memory._sessions or memory.episodic.load_conversation(conv_id) is not None
+    ):
+        return conv_id
+    return memory.current_conv_id or conv_id
+
+
+async def _run_agent_events(
     question: str,
     generator: Generator,
     registry: ToolRegistry,
@@ -301,39 +334,42 @@ async def run_agent_loop(
     trace: Trace,
     max_iterations: int = 6,
     conv_id: str | None = None,
-) -> AgentResult:
-    """Hand-rolled Plan → Act → Observe loop."""
+    use_rerank: bool | None = None,
+) -> AsyncGenerator[dict, None]:
+    """Unified Plan -> Act -> Observe engine driving both run_agent_loop and run_agent_stream."""
     start = time.monotonic()
     conv_id = conv_id or uuid.uuid4().hex[:12]
+    session_id = _resolve_session_id(memory, conv_id)
     system_prompt = build_system_prompt(registry, max_iterations)
 
-    # Build initial context
-    context = memory.short_term.get_context()
-    if context:
-        context = f"Recent conversation:\n{context}\n\n"
-    user_prompt = f"{context}Current question: {question}"
+    # Structured multi-turn chat history scoped to this conversation
+    short_term = memory.get_short_term(session_id)
+    messages: list[dict] = [
+        {"role": "system", "content": system_prompt},
+        *short_term.get_messages(),
+        {"role": "user", "content": f"Current question: {question}"},
+    ]
 
     steps: list[AgentStep] = []
     tools_called: list[str] = []
+    attempted: set[str | None] = set()
+    latest_citations: list[dict] = []
+    discovered_topics: list[str] = []
     tokens_used = {"prompt": 0, "completion": 0}
     state = AgentState.PLANNING
-    final_answer = None
-    error = None
+    final_answer: str | None = None
+    error: str | None = None
 
     for iteration in range(1, max_iterations + 1):
         trace.log(f"iteration_{iteration}_start", {"state": state})
+        yield {"type": "step_start", "iteration": iteration, "state": "planning"}
 
-        # PLANNING: Ask LLM what to do
-        step_start = time.monotonic()
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
-        resp, plan_err = _plan(generator, settings, messages)
+        resp, plan_err = await _plan_async(generator, settings, messages)
         if resp is None:
             error = f"LLM call failed: {plan_err}"
             state = AgentState.ERROR
             trace.log("llm_error", {"error": plan_err})
+            yield {"type": "error", "error": error}
             break
 
         tokens_used["prompt"] += resp.usage.prompt_tokens if resp.usage else 0
@@ -341,9 +377,7 @@ async def run_agent_loop(
 
         raw = (resp.choices[0].message.content or "").strip()
         decision = _parse_decision(raw)
-        _apply_grounding(
-            decision, {s.tool_name for s in steps}, question, trace
-        )
+        _apply_grounding(decision, attempted, question, trace)
 
         thought = decision.get("thought", "")
         tool_name = decision.get("tool")
@@ -359,29 +393,41 @@ async def run_agent_loop(
             tool_result=None,
         )
 
-        # If final answer, we're done
+        yield {"type": "thought", "iteration": iteration, "thought": thought}
+
         if final_answer:
             trace.log("final_answer", {"answer": final_answer, "iteration": iteration})
             state = AgentState.COMPLETE
             steps.append(step)
+            yield {"type": "final_answer", "answer": final_answer}
             break
 
-        # ACTING: Execute tool
+        # Record the assistant's structured decision before appending tool observation
+        messages.append({"role": "assistant", "content": raw or json.dumps(decision)})
+
         if tool_name:
             state = AgentState.ACTING
+            attempted.add(tool_name)
+            yield {"type": "tool_call", "tool": tool_name, "args": tool_args}
             tool = registry.get(tool_name)
             if not tool:
-                step.tool_result = ToolResult(success=False, error=f"Unknown tool: {tool_name}")
+                result = ToolResult(success=False, error=f"Unknown tool: {tool_name}")
+                step.tool_result = result
                 trace.log("tool_error", {"tool": tool_name, "error": "unknown"})
             else:
                 valid, err = tool.validate_args(tool_args)
                 if not valid:
-                    step.tool_result = ToolResult(success=False, error=err)
+                    result = ToolResult(success=False, error=err)
+                    step.tool_result = result
                     trace.log("tool_error", {"tool": tool_name, "error": err})
                 else:
                     trace.log("tool_call", {"tool": tool_name, "args": tool_args})
+                    exec_args = dict(tool_args)
+                    if tool_name == "search_knowledge" and use_rerank is not None:
+                        exec_args.setdefault("use_rerank", use_rerank)
                     step_start = time.monotonic()
-                    result = await tool.execute(**tool_args)
+                    with otel_span("agent.tool", attributes={"tool.name": tool_name}):
+                        result = await tool.execute(**exec_args)
                     step.duration_ms = (time.monotonic() - step_start) * 1000
                     step.tool_result = result
                     tools_called.append(tool_name)
@@ -393,48 +439,82 @@ async def run_agent_loop(
                             "latency_ms": step.duration_ms,
                         },
                     )
+                    if tool_name == "search_knowledge" and result.success and isinstance(result.data, list):
+                        latest_citations = [
+                            {
+                                "index": idx,
+                                "source": item.get("source", ""),
+                                "section": item.get("section", ""),
+                                "chunk_id": item.get("chunk_id", ""),
+                                "text": item.get("text", ""),
+                                "score": item.get("score", 0.0),
+                            }
+                            for idx, item in enumerate(result.data, start=1)
+                            if isinstance(item, dict)
+                        ]
+                        for c in latest_citations:
+                            src = str(c.get("source") or "")
+                            if src:
+                                stem = src.rsplit(".", 1)[0]
+                                if stem and stem not in discovered_topics:
+                                    discovered_topics.append(stem)
 
-                    # OBSERVING: Add result to context for next iteration
-                    state = AgentState.OBSERVING
-                    result_text = json.dumps(result.to_dict(), ensure_ascii=False)
-                    user_prompt = f"{user_prompt}\n\nTool result ({tool_name}):\n{result_text}\n\nDecide next step."
+            yield {"type": "tool_result", "tool": tool_name, "result": result.to_dict()}
+
+            state = AgentState.OBSERVING
+            result_text = json.dumps(result.to_dict(), ensure_ascii=False)
+            messages.append(
+                {
+                    "role": "user",
+                    "content": f"Tool result ({tool_name}):\n{result_text}\n\nDecide next step.",
+                }
+            )
         else:
-            # No tool called, no final answer -> nudge
-            user_prompt = f"{user_prompt}\n\nYou didn't call a tool or give a final answer. Please decide next step."
+            yield {"type": "nudge", "message": "No tool or final answer provided"}
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "You didn't call a tool or give a final answer. Please decide next step.",
+                }
+            )
 
         steps.append(step)
 
-        # Cycle detection: if last 3 steps same tool with similar args, break
+        # Cycle detection: if last 3 steps called the same tool, stop gracefully
         if len(steps) >= 3:
             recent = steps[-3:]
-            if all(s.tool_name == recent[0].tool_name for s in recent):
+            if recent[0].tool_name is not None and all(
+                s.tool_name == recent[0].tool_name for s in recent
+            ):
                 trace.log("cycle_detected", {"tool": recent[0].tool_name})
                 if not final_answer:
                     final_answer = (
                         "I noticed I was repeating the same action. Here's what I found so far."
                     )
+                    yield {"type": "final_answer", "answer": final_answer}
                 break
-
     else:
-        # Max iterations reached
         trace.log("max_iterations_reached", {"iterations": max_iterations})
+        yield {"type": "max_iterations", "message": "Iteration limit reached"}
         if not final_answer:
             final_answer = "I couldn't reach a conclusion within the iteration limit. Please try rephrasing your question."
 
     total_latency = (time.monotonic() - start) * 1000
     success = error is None and final_answer is not None
 
-    # Save turn to memory
-    if memory.current_conv_id:
+    if session_id and (memory.current_conv_id or session_id in memory._sessions):
         memory.add_turn(
             user_msg=question,
             assistant_msg=final_answer or error or "",
             tools_used=tools_called,
             success=success,
             trace_id=trace.trace_id,
+            topics=discovered_topics,
+            conv_id=session_id,
         )
 
-    return AgentResult(
+    stream_answer = final_answer or "I couldn't reach a conclusion. Please try rephrasing."
+    result_obj = AgentResult(
         answer=final_answer or error or "Agent execution failed.",
         steps=steps,
         trace_id=trace.trace_id,
@@ -445,8 +525,48 @@ async def run_agent_loop(
         error=error,
     )
 
+    yield {
+        "type": "done",
+        "answer": stream_answer,
+        "tools_called": tools_called,
+        "tokens_used": tokens_used,
+        "conversation_id": conv_id,
+        "trace_id": trace.trace_id,
+        "citations": latest_citations,
+        "_result": result_obj,
+    }
 
-# Streaming variant (yields steps as they happen)
+
+async def run_agent_loop(
+    question: str,
+    generator: Generator,
+    registry: ToolRegistry,
+    memory: MemoryManager,
+    settings: Settings,
+    trace: Trace,
+    max_iterations: int = 6,
+    conv_id: str | None = None,
+    use_rerank: bool | None = None,
+) -> AgentResult:
+    """Hand-rolled Plan -> Act -> Observe loop."""
+    result: AgentResult | None = None
+    async for event in _run_agent_events(
+        question=question,
+        generator=generator,
+        registry=registry,
+        memory=memory,
+        settings=settings,
+        trace=trace,
+        max_iterations=max_iterations,
+        conv_id=conv_id,
+        use_rerank=use_rerank,
+    ):
+        if event.get("type") == "done":
+            result = event["_result"]
+    assert result is not None
+    return result
+
+
 async def run_agent_stream(
     question: str,
     generator: Generator,
@@ -456,99 +576,21 @@ async def run_agent_stream(
     trace: Trace,
     max_iterations: int = 6,
     conv_id: str | None = None,
+    use_rerank: bool | None = None,
 ) -> AsyncGenerator[dict, None]:
-    """Streaming version yields events: step_start, step_end, final."""
-    conv_id = conv_id or uuid.uuid4().hex[:12]
-    system_prompt = build_system_prompt(registry, max_iterations)
-    context = memory.short_term.get_context()
-    if context:
-        context = f"Recent conversation:\n{context}\n\n"
-    user_prompt = f"{context}Current question: {question}"
-
-    tools_called: list[str] = []
-    attempted: set[str | None] = set()
-    tokens_used = {"prompt": 0, "completion": 0}
-    final_answer = None
-    error = None
-
-    for iteration in range(1, max_iterations + 1):
-        yield {"type": "step_start", "iteration": iteration, "state": "planning"}
-
-        # Planning
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
-        resp, plan_err = _plan(generator, settings, messages)
-        if resp is None:
-            error = f"LLM call failed: {plan_err}"
-            trace.log("llm_error", {"error": plan_err})
-            yield {"type": "error", "error": error}
-            break
-        tokens_used["prompt"] += resp.usage.prompt_tokens if resp.usage else 0
-        tokens_used["completion"] += resp.usage.completion_tokens if resp.usage else 0
-
-        raw = (resp.choices[0].message.content or "").strip()
-        decision = _parse_decision(raw)
-        _apply_grounding(decision, attempted, question, trace)
-
-        thought = decision.get("thought", "")
-        tool_name = decision.get("tool")
-        tool_args = decision.get("args") or {}
-        final_answer = decision.get("final_answer")
-
-        yield {"type": "thought", "iteration": iteration, "thought": thought}
-
-        if final_answer:
-            yield {"type": "final_answer", "answer": final_answer}
-            break
-
-        if tool_name:
-            yield {"type": "tool_call", "tool": tool_name, "args": tool_args}
-            attempted.add(tool_name)
-            tool = registry.get(tool_name)
-            if tool:
-                valid, err = tool.validate_args(tool_args)
-                if not valid:
-                    result = ToolResult(success=False, error=err)
-                else:
-                    result = await tool.execute(**tool_args)
-                    tools_called.append(tool_name)
-            else:
-                result = ToolResult(success=False, error=f"Unknown tool: {tool_name}")
-
-            yield {"type": "tool_result", "tool": tool_name, "result": result.to_dict()}
-
-            # Update context
-            result_text = json.dumps(result.to_dict(), ensure_ascii=False)
-            user_prompt = (
-                f"{user_prompt}\n\nTool result ({tool_name}):\n{result_text}\n\nDecide next step."
-            )
+    """Streaming version yields events: step_start, thought, tool_call, tool_result, final_answer, done."""
+    async for event in _run_agent_events(
+        question=question,
+        generator=generator,
+        registry=registry,
+        memory=memory,
+        settings=settings,
+        trace=trace,
+        max_iterations=max_iterations,
+        conv_id=conv_id,
+        use_rerank=use_rerank,
+    ):
+        if event.get("type") == "done":
+            yield {k: v for k, v in event.items() if k != "_result"}
         else:
-            yield {"type": "nudge", "message": "No tool or final answer provided"}
-            user_prompt = f"{user_prompt}\n\nPlease call a tool or provide final_answer."
-
-    else:
-        yield {"type": "max_iterations", "message": "Iteration limit reached"}
-
-    if not final_answer:
-        final_answer = "I couldn't reach a conclusion. Please try rephrasing."
-
-    # Save to memory
-    if memory.current_conv_id:
-        memory.add_turn(
-            user_msg=question,
-            assistant_msg=final_answer,
-            tools_used=tools_called,
-            success=error is None,
-            trace_id=trace.trace_id,
-        )
-
-    yield {
-        "type": "done",
-        "answer": final_answer,
-        "tools_called": tools_called,
-        "tokens_used": tokens_used,
-        "conversation_id": conv_id,
-        "trace_id": trace.trace_id,
-    }
+            yield event

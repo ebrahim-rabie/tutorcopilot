@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.agent.loop import run_agent_loop
 from app.generate import Generator, retry_transient
+from app.guardrails.manager import GuardrailManager
 from app.memory.manager import MemoryManager
 from app.settings import Settings
 from app.tools.registry import ToolRegistry
@@ -35,44 +36,57 @@ class AgentResponse(BaseModel):
     error: str | None = None
 
 
-# Dependencies
-def get_memory() -> MemoryManager:
-    from app.main import app
-
-    return app.state.memory
+# Dependencies (scoped to request.app.state for clean multi-instance isolation)
+def get_memory(request: Request) -> MemoryManager:
+    return request.app.state.memory
 
 
-def get_tool_registry() -> ToolRegistry:
-    from app.main import app
-
-    return app.state.get_tool_registry_dep()
+def get_tool_registry(request: Request) -> ToolRegistry:
+    return request.app.state.get_tool_registry_dep()
 
 
-def get_generator() -> Generator:
-    from app.main import app
-
-    return app.state.get_generator_dep()
+def get_generator(request: Request) -> Generator:
+    return request.app.state.get_generator_dep()
 
 
-def get_settings() -> Settings:
-    from app.main import app
+def get_settings(request: Request) -> Settings:
+    return request.app.state.settings
 
-    return app.state.settings
+
+def get_guardrails(request: Request) -> GuardrailManager:
+    return request.app.state.get_guardrails_dep()
+
+
+def _enforce_guardrails(request: Request, guardrails: GuardrailManager, text: str) -> None:
+    client_id = request.client.host if request.client else "default"
+    allowed, err = guardrails.check_rate_limit(client_id)
+    if not allowed:
+        raise HTTPException(status_code=429, detail=err)
+    valid, err = guardrails.validate_input(text)
+    if not valid:
+        raise HTTPException(status_code=400, detail=err)
 
 
 @router.post("/ask", response_model=AgentResponse)
 async def agent_ask(
     req: AgentRequest,
+    request: Request,
     memory: MemoryManager = Depends(get_memory),
     registry: ToolRegistry = Depends(get_tool_registry),
     generator: Generator = Depends(get_generator),
     settings: Settings = Depends(get_settings),
+    guardrails: GuardrailManager = Depends(get_guardrails),
 ):
     """Run the agent loop and return the final answer."""
+    _enforce_guardrails(request, guardrails, req.question)
     if not generator.available():
         raise HTTPException(503, "LLM not configured")
 
-    conv_id = req.conversation_id or memory.start_conversation()
+    try:
+        conv_id, _ = memory.get_or_create_session(req.conversation_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     trace = Trace(settings.trace_dir)
     try:
         result = await run_agent_loop(
@@ -84,6 +98,7 @@ async def agent_ask(
             trace=trace,
             max_iterations=req.max_iterations,
             conv_id=conv_id,
+            use_rerank=req.use_rerank,
         )
     finally:
         trace.save()
@@ -104,33 +119,43 @@ async def agent_ask(
 @router.post("/stream")
 async def agent_stream(
     req: AgentRequest,
+    request: Request,
     memory: MemoryManager = Depends(get_memory),
     registry: ToolRegistry = Depends(get_tool_registry),
     generator: Generator = Depends(get_generator),
     settings: Settings = Depends(get_settings),
+    guardrails: GuardrailManager = Depends(get_guardrails),
 ):
     """Stream agent execution as Server-Sent Events."""
+    _enforce_guardrails(request, guardrails, req.question)
     if not generator.available():
         raise HTTPException(503, "LLM not configured")
 
-    conv_id = req.conversation_id or memory.start_conversation()
+    try:
+        conv_id, _ = memory.get_or_create_session(req.conversation_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     trace = Trace(settings.trace_dir)
 
     async def event_generator() -> AsyncGenerator[str, None]:
         from app.streaming.sse import sse_generator
 
-        async for chunk in sse_generator(
-            req.question,
-            generator,
-            registry,
-            memory,
-            settings,
-            trace,
-            max_iterations=req.max_iterations,
-            conv_id=conv_id,
-        ):
-            yield chunk
-        trace.save()
+        try:
+            async for chunk in sse_generator(
+                req.question,
+                generator,
+                registry,
+                memory,
+                settings,
+                trace,
+                max_iterations=req.max_iterations,
+                conv_id=conv_id,
+                use_rerank=req.use_rerank,
+            ):
+                yield chunk
+        finally:
+            trace.save()
 
     return StreamingResponse(
         event_generator(),
@@ -139,14 +164,25 @@ async def agent_stream(
     )
 
 
+@router.get("/conversations")
+async def list_conversations(
+    limit: int = 30,
+    memory: MemoryManager = Depends(get_memory),
+):
+    """List saved episodic conversations for the UI history sidebar."""
+    return {"conversations": memory.episodic.list_conversations(limit=max(1, min(limit, 100)))}
+
+
 @router.get("/conversations/{conversation_id}")
 async def get_conversation(
     conversation_id: str,
     memory: MemoryManager = Depends(get_memory),
 ):
     """Get conversation history."""
-    # Load from episodic memory
-    conv = memory.episodic.load_conversation(conversation_id)
+    try:
+        conv = memory.episodic.load_conversation(conversation_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not conv:
         raise HTTPException(404, "Conversation not found")
     return conv
@@ -157,16 +193,23 @@ async def end_conversation(
     conversation_id: str,
     memory: MemoryManager = Depends(get_memory),
 ):
-    """End and persist a conversation."""
-    if memory.current_conv_id == conversation_id:
-        memory.end_conversation()
+    """End and persist a specific conversation."""
+    try:
+        memory.end_conversation(conv_id=conversation_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"status": "ended", "conversation_id": conversation_id}
 
 
 @router.get("/memory/weak-topics")
 async def get_weak_topics(memory: MemoryManager = Depends(get_memory)):
     """Get topics the user struggles with."""
-    return {"weakest_topic": memory.get_weakest_topic()}
+    topics = (
+        memory.long_term.get_ranked_topics()
+        if hasattr(memory.long_term, "get_ranked_topics")
+        else []
+    )
+    return {"weakest_topic": memory.get_weakest_topic(), "topics": topics}
 
 
 # --- Voice: speech-to-text -----------------------------------------------

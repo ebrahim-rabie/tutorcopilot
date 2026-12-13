@@ -9,6 +9,9 @@ const stopBtn = $("stop");
 const bannerEl = $("banner");
 const micBtn = $("mic");
 const ttsBtn = $("tts");
+const traceDrawerEl = $("trace-drawer");
+const traceDrawerIdEl = $("trace-drawer-id");
+const traceBodyEl = $("trace-body");
 
 let conversationId = null;
 let busy = false;
@@ -49,6 +52,176 @@ function truncate(s, n) {
   return s.length > n ? s.slice(0, n) + "\n…" : s;
 }
 
+/* ---------------- safe Markdown + citations ---------------- */
+
+function appendInline(parent, text, citations, onCiteClick) {
+  // Tokenize inline code, bold, italic, and [1] / [1, 2] citations without innerHTML.
+  const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[\d+(?:,\s*\d+)*\])/g;
+  let last = 0;
+  let m;
+  while ((m = tokenRe.exec(text)) !== null) {
+    if (m.index > last) {
+      parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+    }
+    const tok = m[0];
+    if (tok.startsWith("`") && tok.endsWith("`")) {
+      parent.appendChild(el("code", "inline", tok.slice(1, -1)));
+    } else if (tok.startsWith("**") && tok.endsWith("**")) {
+      parent.appendChild(el("strong", null, tok.slice(2, -2)));
+    } else if (tok.startsWith("*") && tok.endsWith("*")) {
+      parent.appendChild(el("em", null, tok.slice(1, -1)));
+    } else if (tok.startsWith("[") && tok.endsWith("]")) {
+      const nums = tok
+        .slice(1, -1)
+        .split(",")
+        .map((s) => parseInt(s.trim(), 10))
+        .filter((n) => !Number.isNaN(n));
+      const matched = nums.filter((n) => citations && citations[n - 1]);
+      if (matched.length > 0 && onCiteClick) {
+        matched.forEach((n) => {
+          const btn = el("button", "cite-pill", `[${n}]`);
+          btn.type = "button";
+          btn.title = `${citations[n - 1].source || "source"}`;
+          btn.addEventListener("click", () => onCiteClick(n, btn));
+          parent.appendChild(btn);
+        });
+      } else {
+        parent.appendChild(document.createTextNode(tok));
+      }
+    }
+    last = tokenRe.lastIndex;
+  }
+  if (last < text.length) {
+    parent.appendChild(document.createTextNode(text.slice(last)));
+  }
+}
+
+function makeCodeBlock(lang, code) {
+  const wrap = el("div", "code-block");
+  const head = el("div", "code-head");
+  head.appendChild(el("span", null, lang || "code"));
+  const copyBtn = el("button", "code-copy", "Copy");
+  copyBtn.type = "button";
+  copyBtn.addEventListener("click", () => {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(code).then(() => {
+        copyBtn.textContent = "Copied";
+        setTimeout(() => {
+          copyBtn.textContent = "Copy";
+        }, 1200);
+      }).catch(() => {});
+    }
+  });
+  head.appendChild(copyBtn);
+  const pre = document.createElement("pre");
+  const codeEl = document.createElement("code");
+  codeEl.textContent = code;
+  pre.appendChild(codeEl);
+  wrap.append(head, pre);
+  return wrap;
+}
+
+function renderProseSegment(container, segment, citations, onCiteClick) {
+  const lines = segment.split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+    const hMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
+    if (hMatch) {
+      const tag = hMatch[1].length <= 2 ? "h3" : "h4";
+      const h = el(tag);
+      appendInline(h, hMatch[2], citations, onCiteClick);
+      container.appendChild(h);
+      i += 1;
+      continue;
+    }
+    if (/^[-*]\s+/.test(trimmed)) {
+      const ul = document.createElement("ul");
+      while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
+        const li = document.createElement("li");
+        appendInline(li, lines[i].trim().replace(/^[-*]\s+/, ""), citations, onCiteClick);
+        ul.appendChild(li);
+        i += 1;
+      }
+      container.appendChild(ul);
+      continue;
+    }
+    if (/^\d+\.\s+/.test(trimmed)) {
+      const ol = document.createElement("ol");
+      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+        const li = document.createElement("li");
+        appendInline(li, lines[i].trim().replace(/^\d+\.\s+/, ""), citations, onCiteClick);
+        ol.appendChild(li);
+        i += 1;
+      }
+      container.appendChild(ol);
+      continue;
+    }
+    const paraLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^(#{1,3}\s+|[-*]\s+|\d+\.\s+)/.test(lines[i].trim())
+    ) {
+      paraLines.push(lines[i]);
+      i += 1;
+    }
+    const p = document.createElement("p");
+    paraLines.forEach((pl, idx) => {
+      if (idx > 0) p.appendChild(document.createElement("br"));
+      appendInline(p, pl, citations, onCiteClick);
+    });
+    container.appendChild(p);
+  }
+}
+
+function renderMarkdown(targetEl, rawText, citations, onCiteClick) {
+  targetEl.textContent = "";
+  const text = String(rawText || "");
+  const fenceRe = /```([a-zA-Z0-9_+-]*)[ \t]*\n([\s\S]*?)```/g;
+  let last = 0;
+  let m;
+  while ((m = fenceRe.exec(text)) !== null) {
+    if (m.index > last) {
+      renderProseSegment(targetEl, text.slice(last, m.index), citations, onCiteClick);
+    }
+    targetEl.appendChild(makeCodeBlock(m[1], m[2].replace(/\n$/, "")));
+    last = fenceRe.lastIndex;
+  }
+  if (last < text.length) {
+    renderProseSegment(targetEl, text.slice(last), citations, onCiteClick);
+  }
+}
+
+function renderCitationPreview(bubble, citeIndex, pillBtn) {
+  const cite = bubble.citations && bubble.citations[citeIndex - 1];
+  if (!cite) return;
+  const active = bubble.activeCiteIndex === citeIndex;
+  bubble.answer.querySelectorAll(".cite-pill").forEach((b) => b.classList.remove("active"));
+  bubble.citePreview.textContent = "";
+  if (active) {
+    bubble.activeCiteIndex = null;
+    bubble.citePreview.classList.add("hidden");
+    return;
+  }
+  bubble.activeCiteIndex = citeIndex;
+  if (pillBtn) pillBtn.classList.add("active");
+  const head = el("div", "cite-preview-head");
+  const title = `[${citeIndex}] ${cite.source || "source"}${cite.section ? " · " + cite.section : ""}`;
+  head.appendChild(el("span", null, title));
+  if (cite.score != null) {
+    head.appendChild(el("span", "chip time", `score ${Number(cite.score).toFixed(3)}`));
+  }
+  bubble.citePreview.append(head, el("div", "cite-preview-text", cite.text || "(no excerpt)"));
+  bubble.citePreview.classList.remove("hidden");
+  scrollDown();
+}
+
 /* ---------------- sidebar ---------------- */
 
 async function loadHealth() {
@@ -73,12 +246,97 @@ async function loadHealth() {
 
 async function loadWeakTopics() {
   const target = $("weak-topic");
+  const listEl = $("topic-list");
   try {
     const w = await (await fetch("/agent/memory/weak-topics")).json();
     target.textContent = w.weakest_topic ? `⚠ ${w.weakest_topic}` : "none yet";
     target.classList.toggle("muted", !w.weakest_topic);
+    if (listEl) {
+      listEl.textContent = "";
+      const topics = Array.isArray(w.topics) ? w.topics.slice(0, 5) : [];
+      topics.forEach((t) => {
+        const btn = el("button", "topic-item");
+        btn.type = "button";
+        btn.title = `Quiz me on ${t.topic}`;
+        const row = el("div", "topic-row");
+        row.append(
+          el("span", null, t.topic),
+          el("span", "muted", `${Math.round((t.weakness_score || 0) * 100)}%`)
+        );
+        const bar = el("div", "topic-bar");
+        const fill = document.createElement("span");
+        fill.style.width = `${Math.max(8, Math.round((t.weakness_score || 0) * 100))}%`;
+        bar.appendChild(fill);
+        btn.append(row, bar);
+        btn.addEventListener("click", () => {
+          if (busy) return;
+          inputEl.value = `Quiz me on ${t.topic}`;
+          sendMessage();
+        });
+        listEl.appendChild(btn);
+      });
+    }
   } catch {
     target.textContent = "—";
+  }
+}
+
+async function loadConversations() {
+  const listEl = $("conv-list");
+  if (!listEl) return;
+  try {
+    const res = await fetch("/agent/conversations");
+    if (!res.ok) return;
+    const data = await res.json();
+    const convs = Array.isArray(data.conversations) ? data.conversations : [];
+    listEl.textContent = "";
+    if (!convs.length) {
+      listEl.textContent = "none yet";
+      listEl.classList.add("muted");
+      return;
+    }
+    listEl.classList.remove("muted");
+    convs.forEach((c) => {
+      const btn = el("button", "conv-item" + (c.conversation_id === conversationId ? " active" : ""));
+      btn.type = "button";
+      btn.append(
+        el("div", "conv-preview", c.preview || c.conversation_id),
+        el("div", "conv-meta", `${c.turn_count || 0} turns · ${c.conversation_id}`)
+      );
+      btn.addEventListener("click", () => openSavedConversation(c.conversation_id));
+      listEl.appendChild(btn);
+    });
+  } catch {
+    /* server offline */
+  }
+}
+
+async function openSavedConversation(convId) {
+  if (busy) return;
+  try {
+    const res = await fetch(`/agent/conversations/${encodeURIComponent(convId)}`);
+    if (!res.ok) {
+      showBanner(`Could not load conversation ${convId}`, true);
+      return;
+    }
+    const conv = await res.json();
+    conversationId = conv.conversation_id || convId;
+    updateConvLabel();
+    messagesEl.textContent = "";
+    (conv.turns || []).forEach((t) => {
+      addUserMsg(t.user_message || "");
+      const bubble = createAssistantMsg();
+      bubble.thinking.classList.add("hidden");
+      bubble.rawAnswer = t.assistant_message || "";
+      renderMarkdown(bubble.answer, bubble.rawAnswer, [], null);
+      bubble.answered = true;
+      const tools = (t.tools_used || []).join(", ") || "none";
+      renderMeta(bubble, [`tools: ${tools}`], t.trace_id || "");
+    });
+    loadConversations();
+    scrollDown();
+  } catch (err) {
+    showBanner("Failed to open conversation: " + err.message, true);
   }
 }
 
@@ -90,14 +348,14 @@ async function saveAndNew() {
   if (busy) return;
   if (conversationId) {
     try {
-      await fetch(`/agent/conversations/${conversationId}`, { method: "DELETE" });
+      await fetch(`/agent/conversations/${encodeURIComponent(conversationId)}`, { method: "DELETE" });
     } catch {
       /* server unreachable — conversation stays in memory only */
     }
   }
   conversationId = null;
   updateConvLabel();
-  messagesEl.innerHTML = "";
+  messagesEl.textContent = "";
   const w = el("div", "welcome", "");
   w.id = "welcome";
   w.append(
@@ -107,6 +365,49 @@ async function saveAndNew() {
   );
   messagesEl.appendChild(w);
   loadWeakTopics();
+  loadConversations();
+}
+
+/* ---------------- trace inspector drawer ---------------- */
+
+function closeTraceDrawer() {
+  if (traceDrawerEl) traceDrawerEl.classList.add("hidden");
+}
+
+async function openTraceDrawer(traceId) {
+  if (!traceDrawerEl || !traceId) return;
+  traceDrawerIdEl.textContent = traceId;
+  traceBodyEl.textContent = "";
+  traceBodyEl.appendChild(el("div", "muted", "Loading trace…"));
+  traceDrawerEl.classList.remove("hidden");
+  try {
+    const res = await fetch(`/traces/${encodeURIComponent(traceId)}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const trace = await res.json();
+    traceBodyEl.textContent = "";
+    const t0 = trace.started_at || 0;
+    const events = Array.isArray(trace.events) ? trace.events : [];
+    if (!events.length) {
+      traceBodyEl.appendChild(el("div", "muted", "No events recorded in this trace."));
+      return;
+    }
+    events.forEach((ev) => {
+      const card = el("div", "trace-event");
+      const head = el("div", "trace-event-head");
+      const relMs = t0 && ev.ts ? `+${Math.max(0, Math.round((ev.ts - t0) * 1000))} ms` : "";
+      head.append(el("span", null, ev.name || "event"), el("span", "muted mono", relMs));
+      card.appendChild(head);
+      if (ev.data != null) {
+        const pre = document.createElement("pre");
+        pre.textContent = truncate(fmtJson(ev.data), 800);
+        card.appendChild(pre);
+      }
+      traceBodyEl.appendChild(card);
+    });
+  } catch (err) {
+    traceBodyEl.textContent = "";
+    traceBodyEl.appendChild(el("div", "muted", `Failed to load trace: ${err.message}`));
+  }
 }
 
 /* ---------------- message rendering ---------------- */
@@ -126,11 +427,41 @@ function createAssistantMsg() {
   const steps = el("div", "steps");
   const thinking = el("div", "thinking", "thinking ");
   const answer = el("div", "answer");
+  const citePreview = el("div", "cite-preview hidden");
   const meta = el("div", "meta hidden");
-  wrap.append(steps, thinking, answer, meta);
+  wrap.append(steps, thinking, answer, citePreview, meta);
   messagesEl.appendChild(wrap);
   scrollDown();
-  return { wrap, steps, thinking, answer, meta, answered: false };
+  return {
+    wrap,
+    steps,
+    thinking,
+    answer,
+    citePreview,
+    meta,
+    answered: false,
+    rawAnswer: "",
+    citations: [],
+    activeCiteIndex: null,
+  };
+}
+
+function renderMeta(bubble, parts, traceId) {
+  bubble.meta.textContent = "";
+  const cleanParts = parts.filter(Boolean);
+  if (!cleanParts.length && !traceId) return;
+  if (cleanParts.length) {
+    bubble.meta.appendChild(document.createTextNode(cleanParts.join(" · ")));
+  }
+  if (traceId) {
+    if (cleanParts.length) bubble.meta.appendChild(document.createTextNode(" · "));
+    const btn = el("button", "trace-link", `trace ${traceId}`);
+    btn.type = "button";
+    btn.title = "Inspect execution trace";
+    btn.addEventListener("click", () => openTraceDrawer(traceId));
+    bubble.meta.appendChild(btn);
+  }
+  bubble.meta.classList.remove("hidden");
 }
 
 function addThought(bubble, iteration, text) {
@@ -160,6 +491,15 @@ function addToolResult(bubble, pending, tool, result) {
   }
   card.dataset.done = "1";
   const ok = !!(result && result.success);
+  if (ok && tool === "search_knowledge" && Array.isArray(result.data)) {
+    bubble.citations = result.data.map((item, idx) => ({
+      index: idx + 1,
+      source: item.source || "",
+      section: item.section || "",
+      text: item.text || "",
+      score: item.score,
+    }));
+  }
   const chips = el("div", "chips");
   chips.append(el("span", "chip " + (ok ? "ok" : "fail"), ok ? "ok" : "fail"));
   if (result && result.latency_ms != null) {
@@ -182,15 +522,11 @@ function addWarn(bubble, text) {
   scrollDown();
 }
 
-function finishBubble(bubble, metaText) {
+function finishBubble(bubble) {
   bubble.thinking.classList.add("hidden");
   if (!bubble.answered) {
     bubble.answer.textContent = "(stream ended without an answer)";
     bubble.answered = true;
-  }
-  if (metaText) {
-    bubble.meta.textContent = metaText;
-    bubble.meta.classList.remove("hidden");
   }
   scrollDown();
 }
@@ -240,9 +576,12 @@ function handleSseBlock(block, bubble, pending) {
 
     case "final_answer":
       bubble.thinking.classList.add("hidden");
-      bubble.answer.textContent = data.answer || "";
+      bubble.rawAnswer = data.answer || "";
+      renderMarkdown(bubble.answer, bubble.rawAnswer, bubble.citations, (idx, btn) =>
+        renderCitationPreview(bubble, idx, btn)
+      );
       bubble.answered = true;
-      speakAnswer(data.answer || "");
+      speakAnswer(bubble.rawAnswer);
       scrollDown();
       break;
 
@@ -251,11 +590,19 @@ function handleSseBlock(block, bubble, pending) {
         conversationId = data.conversation_id;
         updateConvLabel();
       }
+      if (Array.isArray(data.citations) && data.citations.length) {
+        bubble.citations = data.citations;
+        if (bubble.rawAnswer) {
+          renderMarkdown(bubble.answer, bubble.rawAnswer, bubble.citations, (idx, btn) =>
+            renderCitationPreview(bubble, idx, btn)
+          );
+        }
+      }
       const tools = (data.tools_called || []).join(", ") || "none";
       const tok = data.tokens_used || {};
       const parts = [`tools: ${tools}`, `tokens ${tok.prompt || 0}/${tok.completion || 0}`];
-      if (data.trace_id) parts.push(`trace ${data.trace_id}`);
-      finishBubble(bubble, parts.join(" · "));
+      renderMeta(bubble, parts, data.trace_id || "");
+      finishBubble(bubble);
       break;
     }
 
@@ -267,7 +614,7 @@ function handleSseBlock(block, bubble, pending) {
       break;
 
     case "close":
-      finishBubble(bubble, bubble.meta.textContent || "");
+      finishBubble(bubble);
       break;
 
     default:
@@ -330,7 +677,7 @@ async function sendMessage() {
         handleSseBlock(block, bubble, pending);
       }
     }
-    finishBubble(bubble, bubble.meta.textContent || "");
+    finishBubble(bubble);
   } catch (err) {
     if (err.name === "AbortError") {
       bubble.thinking.classList.add("hidden");
@@ -367,6 +714,9 @@ let recorder = null;
 let recordingTimer = null;
 let listening = false;
 let srFallbackTried = false;
+let currentAudio = null;
+let currentAudioUrl = null;
+let ttsAbortCtrl = null;
 
 function updateTtsBtn() {
   if (ttsMode === "server" && health.tts_provider !== "edge") ttsMode = "off";
@@ -399,7 +749,28 @@ function speakable(text) {
     .slice(0, 4000);
 }
 
+function cleanupServerAudio() {
+  if (currentAudio) {
+    try {
+      currentAudio.pause();
+      currentAudio.currentTime = 0;
+    } catch {
+      /* ignore */
+    }
+    currentAudio = null;
+  }
+  if (currentAudioUrl) {
+    URL.revokeObjectURL(currentAudioUrl);
+    currentAudioUrl = null;
+  }
+}
+
 function stopSpeaking() {
+  if (ttsAbortCtrl) {
+    ttsAbortCtrl.abort();
+    ttsAbortCtrl = null;
+  }
+  cleanupServerAudio();
   if ("speechSynthesis" in window) window.speechSynthesis.cancel();
 }
 
@@ -416,20 +787,34 @@ function speakAnswer(raw) {
   const text = speakable(raw || "");
   if (!text) return;
   if (ttsMode === "server") {
+    stopSpeaking();
+    const ctrl = new AbortController();
+    ttsAbortCtrl = ctrl;
     fetch("/agent/speak", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text }),
+      signal: ctrl.signal,
     })
       .then((res) => {
         if (!res.ok) throw new Error(`TTS HTTP ${res.status}`);
         return res.blob();
       })
       .then((blob) => {
-        const audio = new Audio(URL.createObjectURL(blob));
-        audio.play().catch(() => {});
+        if (ctrl.signal.aborted) return;
+        cleanupServerAudio();
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        currentAudioUrl = url;
+        currentAudio = audio;
+        audio.addEventListener("ended", cleanupServerAudio, { once: true });
+        audio.addEventListener("error", cleanupServerAudio, { once: true });
+        audio.play().catch(() => cleanupServerAudio());
       })
-      .catch(() => speakBrowser(text));
+      .catch((err) => {
+        if (err && err.name === "AbortError") return;
+        speakBrowser(text);
+      });
   } else {
     speakBrowser(text);
   }
@@ -579,10 +964,20 @@ stopBtn.addEventListener("click", () => {
 
 $("btn-new").addEventListener("click", saveAndNew);
 $("refresh-weak").addEventListener("click", loadWeakTopics);
+$("btn-quiz").addEventListener("click", () => {
+  if (busy) return;
+  inputEl.value = "Quiz me on my weakest topic";
+  sendMessage();
+});
+$("trace-close").addEventListener("click", closeTraceDrawer);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeTraceDrawer();
+});
 micBtn.addEventListener("click", toggleMic);
 ttsBtn.addEventListener("click", cycleTts);
 
 updateTtsBtn();
 loadHealth();
 loadWeakTopics();
+loadConversations();
 setInterval(loadHealth, 15000);

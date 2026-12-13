@@ -158,7 +158,16 @@ def test_speak_blank_text(app, client):
     assert resp.status_code == 400
 
 
-def test_health_exposes_voice_flags(client):
+def test_health_exposes_voice_flags(app, client):
+    from app.index import Index
+    from tests.helpers import FakeGenerator, HashEmbedder
+
+    settings = _settings()
+    fake_index = Index(settings, HashEmbedder(dim=32))
+    fake_index.add_documents({"a.md": "test content"})
+    app.dependency_overrides[app.state.get_index_dep] = lambda: fake_index
+    app.dependency_overrides[app.state.get_generator_dep] = lambda: FakeGenerator(answer="ok")
+
     resp = client.get("/health")
     assert resp.status_code == 200
     data = resp.json()

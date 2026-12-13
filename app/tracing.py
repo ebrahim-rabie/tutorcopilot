@@ -2,11 +2,21 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 import uuid
 from pathlib import Path
 
 import numpy as np
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def validate_safe_id(value: str, label: str = "id") -> str:
+    """Validate an identifier used in filenames to prevent path traversal."""
+    if not isinstance(value, str) or not _SAFE_ID_RE.match(value):
+        raise ValueError(f"Invalid {label}: must match [A-Za-z0-9_-]{{1,64}}")
+    return value
 
 
 def _jsonable(value):
@@ -34,7 +44,9 @@ class Trace:
     def __init__(self, trace_dir: str | Path, trace_id: str | None = None):
         self.trace_dir = Path(trace_dir)
         self.trace_dir.mkdir(parents=True, exist_ok=True)
-        self.trace_id = trace_id or uuid.uuid4().hex[:12]
+        self.trace_id = (
+            validate_safe_id(trace_id, "trace_id") if trace_id is not None else uuid.uuid4().hex[:12]
+        )
         self.started_at = time.time()
         self.events: list[dict] = []
 
@@ -54,7 +66,11 @@ class Trace:
 
 
 def load_trace(trace_dir: str | Path, trace_id: str) -> dict | None:
-    path = Path(trace_dir) / f"{trace_id}.json"
+    safe_id = validate_safe_id(trace_id, "trace_id")
+    base = Path(trace_dir).resolve()
+    path = (base / f"{safe_id}.json").resolve()
+    if path.parent != base:
+        raise ValueError("Invalid trace_id path")
     if not path.exists():
         return None
     return json.loads(path.read_text(encoding="utf-8"))

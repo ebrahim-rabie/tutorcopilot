@@ -20,6 +20,9 @@ venv/
 config/saved_index/
 traces/
 evals/reports/
+.coverage
+uvicorn_live.log
+uvicorn_live.err
 
 # OS
 .DS_Store
